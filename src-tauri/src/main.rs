@@ -410,7 +410,7 @@ fn start_recording(app: AppHandle, state: State<AppState>, title: String) -> R<i
         let app_live = app.clone();
         let q = queued.clone();
         let models = cfg.model_set();
-        let engine_opts = cfg.engine.to_options();
+        let engine_opts = cfg.engine_options();
         Some(std::thread::spawn(move || {
             // 引擎加载一次整场复用（实测 0.7s）。加载失败不该让录制挂掉——
             // 实时稿只是加分项，录音本身与会后转写都不依赖它。
@@ -817,7 +817,7 @@ fn run_transcription(
 
     emit(Stage::LoadingModels, 0.0, "加载模型");
     let models = cfg.model_set();
-    let engine = SherpaEngine::new(&models, cfg.engine.to_options()).map_err(err)?;
+    let engine = SherpaEngine::new(&models, cfg.engine_options()).map_err(err)?;
     emit(Stage::LoadingModels, 1.0, "模型就绪");
 
     // 组装两条轨：显式 WAV > 录制分片。

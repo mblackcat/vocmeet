@@ -80,9 +80,9 @@ impl Default for LlmConfig {
 pub struct EngineConfig {
     /// 用哪个识别模型。换模型要先下载对应权重。
     ///
-    /// 新装默认 FireRedASR2（中文更准）；而升级前的配置文件里没有这个字段，
-    /// 读出来要落到 SenseVoice——那些机器上只有 SenseVoice 的权重，
-    /// 悄悄换成 FireRed 会让下一场会议直接报「模型缺失」、逼人先下 840MB。
+    /// 新装默认 Qwen3-ASR-0.6B（中文与中英混说/术语最准、原生标点免 CT-Punc、支持热词）；
+    /// 而升级前的配置文件里没有这个字段，读出来要落到 SenseVoice——那些机器上只有
+    /// SenseVoice 的权重，悄悄换模型会让下一场会议直接报「模型缺失」、逼人先下 880MB。
     #[serde(default = "legacy_asr_model")]
     pub asr_model: AsrModel,
     pub num_threads: i32,
@@ -98,7 +98,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         let d = EngineOptions::default();
         Self {
-            asr_model: AsrModel::FireRedAed,
+            asr_model: AsrModel::Qwen3Asr,
             num_threads: d.num_threads,
             provider: d.provider,
             cluster_threshold: d.cluster_threshold,
@@ -292,6 +292,13 @@ impl Config {
         ModelSet::from_root(&self.models_dir, self.engine.asr_model)
     }
 
+    /// 构造引擎选项（自动把 `preset_terms` 传入热词列表，供支持原生热词的模型使用）。
+    pub fn engine_options(&self) -> EngineOptions {
+        let mut opts = self.engine.to_options();
+        opts.hotwords = self.preset_terms.clone();
+        opts
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("vocmeet.db")
     }
@@ -418,11 +425,11 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_defaults_to_fire_red() {
-        assert_eq!(Config::default().engine.asr_model, AsrModel::FireRedAed);
+    fn fresh_install_defaults_to_qwen3_asr() {
+        assert_eq!(Config::default().engine.asr_model, AsrModel::Qwen3Asr);
         // 没有配置文件 = 新装
         let c = Config::load("no-such-config-file.json").unwrap();
-        assert_eq!(c.engine.asr_model, AsrModel::FireRedAed);
+        assert_eq!(c.engine.asr_model, AsrModel::Qwen3Asr);
     }
 
     #[test]

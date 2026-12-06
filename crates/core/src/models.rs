@@ -25,32 +25,49 @@ use crate::{Error, Result};
 pub enum AsrModel {
     /// SenseVoice-Small int8：最小最快，中文准确率一般。
     SenseVoice,
-    /// FireRedASR2 AED int8：中文明显更准，ASR 耗时约为 SenseVoice 的 6~7 倍。
+    /// FireRedASR2 AED int8：纯声学 AED，中文普通话扎实，ASR 耗时约为 SenseVoice 的 6~7 倍。
     ///
     /// 同期还有个 FireRedASR2 CTC 版，实测（57s 四人中文 + 七段方言/中英混说）
     /// 准确率与 SenseVoice 互有胜负、却慢 5 倍多，所以没收。
     FireRedAed,
+    /// Qwen3-ASR-0.6B int8（Apache-2.0，新装默认）：0.6B 语音大模型，支持 22 种中文方言、
+    /// 强中英混说、原生热词（`preset_terms`）与原生标点（免加载 CT-Punc）。
+    ///
+    /// 同期实测过 Fun-ASR-Nano-2512 int8（两段 120s 真实游戏策划/现场会议录音）：
+    /// 短段偶发日英文幻觉与 `/sil` 泄漏，长段严重漏句（583 字漏至 376 字），所以没收。
+    Qwen3Asr,
 }
 
 /// 一个识别模型的全部静态信息：目录、文件名、下载地址、期望校验和。
 struct AsrSpec {
     dir: &'static str,
-    /// SenseVoice 是单个模型文件；AED 是 encoder。
+    /// SenseVoice 单模型 / FireRed & Qwen3 encoder。
     model_file: &'static str,
-    /// 仅 AED 有。
+    /// FireRed & Qwen3 decoder；SenseVoice 为 None。
     decoder_file: Option<&'static str>,
+    /// 额外组件：Qwen3-ASR 的 conv_frontend.onnx。
+    extra_file: Option<&'static str>,
+    /// 词表/核心 tokenizer 文件（用于存在性检查与 SHA256 校验）。
+    tokens_file: &'static str,
+    /// LLM 类识别模型的 tokenizer 目录（如 `tokenizer`）。
+    tokenizer_dir: Option<&'static str>,
     asset: Asset,
     /// 解压后文件的 SHA256，按 `entries()` 的名字对应。
     sha256: &'static [(&'static str, &'static str)],
 }
 
 impl AsrModel {
-    pub const ALL: [AsrModel; 2] = [AsrModel::SenseVoice, AsrModel::FireRedAed];
+    pub const ALL: [AsrModel; 3] = [
+        AsrModel::SenseVoice,
+        AsrModel::FireRedAed,
+        AsrModel::Qwen3Asr,
+    ];
 
     fn spec(self) -> &'static AsrSpec {
         match self {
             AsrModel::SenseVoice => &SENSE_VOICE,
             AsrModel::FireRedAed => &FIRE_RED_AED,
+            AsrModel::Qwen3Asr => &QWEN3_ASR,
         }
     }
 
@@ -62,6 +79,16 @@ impl AsrModel {
     pub fn download_bytes(self) -> u64 {
         self.spec().asset.approx_bytes
     }
+
+    /// 是否原生输出标点符号（LLM 架构自带标点，可跳过外部 CT-Punc，也规避 FunASR 标点协议）。
+    pub fn has_native_punctuation(self) -> bool {
+        matches!(self, AsrModel::Qwen3Asr)
+    }
+
+    /// 是否原生支持将 `preset_terms` 透传为识别阶段热词。
+    pub fn supports_hotwords(self) -> bool {
+        matches!(self, AsrModel::Qwen3Asr)
+    }
 }
 
 /// 一套完整的推理权重。
@@ -69,23 +96,28 @@ impl AsrModel {
 pub struct ModelSet {
     pub root: PathBuf,
     pub asr: AsrModel,
-    /// SenseVoice 的模型文件，或 FireRed AED 的 encoder。
+    /// SenseVoice 的模型文件 / FireRed & Qwen3 的 encoder。
     pub asr_model: PathBuf,
-    /// FireRed AED 的 decoder；其余模型为 None。
+    /// FireRed & Qwen3 的 decoder；其余为 None。
     pub asr_decoder: Option<PathBuf>,
+    /// Qwen3-ASR 的 conv_frontend.onnx。
+    pub asr_extra: Option<PathBuf>,
     pub asr_tokens: PathBuf,
+    /// Qwen3-ASR 的 tokenizer 目录。
+    pub asr_tokenizer_dir: Option<PathBuf>,
     /// Silero VAD。
     pub vad_model: PathBuf,
     /// pyannote segmentation 3.0（MIT）。
     pub segmentation_model: PathBuf,
     /// 3D-Speaker eres2net 声纹 embedding（Apache-2.0）。
     pub embedding_model: PathBuf,
-    /// CT-Transformer 中英标点恢复 int8。
+    /// CT-Transformer 中英标点恢复 int8（仅无原生标点的识别模型需要）。
     pub punctuation_model: PathBuf,
 }
 
 const SENSE_VOICE_DIR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09";
 const FIRE_RED_AED_DIR: &str = "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26";
+const QWEN3_ASR_DIR: &str = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25";
 const PYANNOTE_DIR: &str = "sherpa-onnx-pyannote-segmentation-3-0";
 const PUNCT_DIR: &str = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8";
 
@@ -99,7 +131,9 @@ impl ModelSet {
             asr,
             asr_model: asr_dir.join(spec.model_file),
             asr_decoder: spec.decoder_file.map(|f| asr_dir.join(f)),
-            asr_tokens: asr_dir.join("tokens.txt"),
+            asr_extra: spec.extra_file.map(|f| asr_dir.join(f)),
+            asr_tokens: asr_dir.join(spec.tokens_file),
+            asr_tokenizer_dir: spec.tokenizer_dir.map(|d| asr_dir.join(d)),
             vad_model: root.join("silero_vad.onnx"),
             segmentation_model: root.join(PYANNOTE_DIR).join("model.onnx"),
             embedding_model: root.join("speaker-embedding.onnx"),
@@ -113,23 +147,33 @@ impl ModelSet {
         if let Some(d) = &self.asr_decoder {
             out.push(("asr_decoder", d.as_path()));
         }
+        if let Some(e) = &self.asr_extra {
+            out.push(("asr_extra", e.as_path()));
+        }
         out.extend([
             ("asr_tokens", self.asr_tokens.as_path()),
             ("vad_model", &self.vad_model),
             ("segmentation_model", &self.segmentation_model),
             ("embedding_model", &self.embedding_model),
-            ("punctuation_model", &self.punctuation_model),
         ]);
+        if !self.asr.has_native_punctuation() {
+            out.push(("punctuation_model", &self.punctuation_model));
+        }
         out
     }
 
     /// 这套权重每个文件的期望 SHA256：识别模型自己的 + 共用的。
     pub fn expected_sha256(&self) -> Vec<(String, String)> {
+        let skip_punct = self.asr.has_native_punctuation();
         self.asr
             .spec()
             .sha256
             .iter()
-            .chain(SHARED_SHA256)
+            .chain(
+                SHARED_SHA256
+                    .iter()
+                    .filter(|(n, _)| !(skip_punct && *n == "punctuation_model")),
+            )
             .map(|(n, h)| (n.to_string(), h.to_string()))
             .collect()
     }
@@ -141,6 +185,14 @@ impl ModelSet {
                 return Err(Error::ModelMissing {
                     name: name.to_string(),
                     path: path.to_path_buf(),
+                });
+            }
+        }
+        if let Some(dir) = &self.asr_tokenizer_dir {
+            if !dir.is_dir() {
+                return Err(Error::ModelMissing {
+                    name: "asr_tokenizer_dir".to_string(),
+                    path: dir.to_path_buf(),
                 });
             }
         }
@@ -216,6 +268,9 @@ static SENSE_VOICE: AsrSpec = AsrSpec {
     dir: SENSE_VOICE_DIR,
     model_file: "model.int8.onnx",
     decoder_file: None,
+    extra_file: None,
+    tokens_file: "tokens.txt",
+    tokenizer_dir: None,
     asset: Asset {
         label: "识别模型 SenseVoice",
         url: concat!(
@@ -243,6 +298,9 @@ static FIRE_RED_AED: AsrSpec = AsrSpec {
     dir: FIRE_RED_AED_DIR,
     model_file: "encoder.int8.onnx",
     decoder_file: Some("decoder.int8.onnx"),
+    extra_file: None,
+    tokens_file: "tokens.txt",
+    tokenizer_dir: None,
     asset: Asset {
         label: "识别模型 FireRedASR2-AED",
         url: concat!(
@@ -258,6 +316,32 @@ static FIRE_RED_AED: AsrSpec = AsrSpec {
         ("asr_model", "54048d66b6e8f3c80ea7ce95efe794587b0fd81d7271651d0decd3803852ae82"),
         ("asr_decoder", "b840ce7196ae4a14d05ae84bbf56082b6b61ccec5610fda907dddbcea37354ff"),
         ("asr_tokens", "1bc613de2112d257e61a349c3e72d1b1a9cf19c33d3ca954197ad2171e5ea07b"),
+    ],
+};
+
+static QWEN3_ASR: AsrSpec = AsrSpec {
+    dir: QWEN3_ASR_DIR,
+    model_file: "encoder.int8.onnx",
+    decoder_file: Some("decoder.int8.onnx"),
+    extra_file: Some("conv_frontend.onnx"),
+    tokens_file: "tokenizer/vocab.json",
+    tokenizer_dir: Some("tokenizer"),
+    asset: Asset {
+        label: "识别模型 Qwen3-ASR-0.6B",
+        url: concat!(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download",
+            "/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2"
+        ),
+        kind: AssetKind::TarBz2 {
+            dir: QWEN3_ASR_DIR,
+        },
+        approx_bytes: 878_702_423,
+    },
+    sha256: &[
+        ("asr_model", "60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9"),
+        ("asr_decoder", "4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771"),
+        ("asr_extra", "d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e"),
+        ("asr_tokens", "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
     ],
 };
 
@@ -334,9 +418,16 @@ const SHARED_SHA256: &[(&str, &str)] = &[
 ];
 
 /// 选定识别模型时要下载的全部资产：识别模型在前，共用的在后。
+/// 原生带标点的 LLM 模型（Qwen3-ASR）跳过 CT-Transformer。
 pub fn assets(asr: AsrModel) -> Vec<Asset> {
+    let skip_punct = asr.has_native_punctuation();
     std::iter::once(asr.spec().asset)
-        .chain(SHARED_ASSETS.iter().copied())
+        .chain(
+            SHARED_ASSETS
+                .iter()
+                .copied()
+                .filter(|a| !(skip_punct && matches!(a.kind, AssetKind::TarBz2 { dir: PUNCT_DIR }))),
+        )
         .collect()
 }
 
@@ -631,8 +722,27 @@ mod tests {
 
     #[test]
     fn asr_model_serializes_as_snake_case() {
-        let j = serde_json::to_string(&AsrModel::FireRedAed).unwrap();
-        assert_eq!(j, "\"fire_red_aed\"");
+        assert_eq!(serde_json::to_string(&AsrModel::FireRedAed).unwrap(), "\"fire_red_aed\"");
+        assert_eq!(serde_json::to_string(&AsrModel::Qwen3Asr).unwrap(), "\"qwen3_asr\"");
+    }
+
+    #[test]
+    fn qwen3_asr_skips_ct_punc_and_has_tokenizer_dir() {
+        let asr = AsrModel::Qwen3Asr;
+        assert!(asr.has_native_punctuation());
+        assert!(asr.supports_hotwords());
+        let set = ModelSet::from_root("x", asr);
+        assert!(set.asr_decoder.is_some());
+        assert!(set.asr_extra.is_some());
+        assert!(set.asr_tokenizer_dir.is_some());
+        assert!(
+            !set.entries().iter().any(|(n, _)| *n == "punctuation_model"),
+            "Qwen3Asr 原生带标点，不应要求 CT-Punc"
+        );
+        assert!(
+            !assets(asr).iter().any(|a| a.url.contains("punctuation-models")),
+            "Qwen3Asr 下载清单不应包含 CT-Punc"
+        );
     }
 
     #[test]

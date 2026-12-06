@@ -123,11 +123,12 @@ export interface LlmConfig {
 }
 
 /** 识别模型。与 Rust 端 `models::AsrModel` 一一对应。 */
-export type AsrModel = "sense_voice" | "fire_red_aed";
+export type AsrModel = "qwen3_asr" | "fire_red_aed" | "sense_voice";
 
 export const ASR_MODELS: Array<{ id: AsrModel; label: string; note: string }> = [
-  { id: "fire_red_aed", label: "FireRedASR2（默认）", note: "中文更准，方言与中英混说明显更好；模型约 840MB，识别耗时约为 SenseVoice 的 6~7 倍" },
-  { id: "sense_voice", label: "SenseVoice", note: "体积小（约 170MB）、速度快，中文准确率一般；低配机器可选" },
+  { id: "qwen3_asr", label: "Qwen3-ASR-0.6B（默认 · Apache-2.0）", note: "语音大模型，中文/方言/中英混说与专名准确率最佳，原生标点（免 CT-Punc）且支持行业热词；约 879MB，速度优于 FireRedASR2" },
+  { id: "fire_red_aed", label: "FireRedASR2", note: "纯声学 AED 高精度，中文普通话扎实、无 LLM 幻觉；约 840MB，需配合外部标点，暂不支持热词" },
+  { id: "sense_voice", label: "SenseVoice", note: "体积小（约 166MB）、速度最快，中文准确率一般；低配机器可选" },
 ];
 
 export interface EngineConfig {

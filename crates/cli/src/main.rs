@@ -31,9 +31,13 @@ struct Cli {
     #[arg(long, global = true)]
     models: Option<PathBuf>,
 
-    /// 覆盖识别模型：sense_voice | fire_red_aed。
+    /// 覆盖识别模型：qwen3_asr | fire_red_aed | sense_voice。
     #[arg(long, global = true, value_parser = parse_asr)]
     asr: Option<AsrModel>,
+
+    /// 覆盖推理线程数。
+    #[arg(long, global = true)]
+    threads: Option<i32>,
 
     #[command(subcommand)]
     command: Command,
@@ -64,6 +68,12 @@ enum Command {
         /// 额外输出 JSON，供评测脚本使用。
         #[arg(long)]
         json: Option<PathBuf>,
+        /// 仅评测、不写入会议数据库（避免污染真实会议列表）。
+        #[arg(long)]
+        no_save: bool,
+        /// 本次关闭热词透传（用于与默认 preset_terms 做 A/B 对照）。
+        #[arg(long)]
+        no_hotwords: bool,
     },
 
     /// 列出会议。
@@ -151,6 +161,9 @@ fn main() -> Result<()> {
     if let Some(a) = cli.asr {
         config.engine.asr_model = a;
     }
+    if let Some(t) = cli.threads {
+        config.engine.num_threads = t;
+    }
     config.ensure_dirs()?;
 
     match cli.command {
@@ -162,7 +175,19 @@ fn main() -> Result<()> {
             meeting,
             title,
             json,
-        } => transcribe(&config, system, mic, speakers, meeting, &title, json),
+            no_save,
+            no_hotwords,
+        } => transcribe(
+            &config,
+            system,
+            mic,
+            speakers,
+            meeting,
+            &title,
+            json,
+            no_save,
+            no_hotwords,
+        ),
         Command::List => list(&config),
         Command::Show {
             meeting,
@@ -260,8 +285,9 @@ fn record(
 }
 
 fn parse_asr(s: &str) -> std::result::Result<AsrModel, String> {
-    serde_json::from_value(serde_json::Value::String(s.to_string()))
-        .map_err(|_| format!("未知识别模型 {s}（可选 sense_voice | fire_red_aed）"))
+    serde_json::from_value(serde_json::Value::String(s.to_string())).map_err(|_| {
+        format!("未知识别模型 {s}（可选 qwen3_asr | fire_red_aed | sense_voice）")
+    })
 }
 
 fn open_store(config: &Config) -> Result<Store> {
@@ -314,10 +340,28 @@ fn doctor(config: &Config) -> Result<()> {
 
 fn load_track(path: Option<PathBuf>) -> Result<Option<audio::Pcm>> {
     let Some(p) = path else { return Ok(None) };
-    let pcm = audio::read_wav(&p).with_context(|| format!("读取 {}", p.display()))?;
+    let is_wav = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "wav" | "wave"))
+        .unwrap_or(false);
+    let pcm = if is_wav {
+        audio::read_wav(&p).with_context(|| format!("读取 {}", p.display()))?
+    } else {
+        let tmp = std::env::temp_dir().join(format!(
+            "vocmeet_cli_decode_{}.wav",
+            std::process::id()
+        ));
+        audio::transcode_to_wav(&p, &tmp, &|_| {})
+            .with_context(|| format!("解码 {}", p.display()))?;
+        let pcm = audio::read_wav(&tmp).with_context(|| format!("读取临时 WAV {}", tmp.display()))?;
+        let _ = std::fs::remove_file(&tmp);
+        pcm
+    };
     Ok(Some(audio::resample_to_target(&pcm)?))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcribe(
     config: &Config,
     system: Option<PathBuf>,
@@ -326,6 +370,8 @@ fn transcribe(
     meeting: Option<i64>,
     title: &str,
     json_out: Option<PathBuf>,
+    no_save: bool,
+    no_hotwords: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         system.is_some() || mic.is_some(),
@@ -333,9 +379,22 @@ fn transcribe(
     );
 
     let models = config.model_set();
+    let mut engine_opts = config.engine_options();
+    if no_hotwords {
+        engine_opts.hotwords.clear();
+    }
     let t0 = std::time::Instant::now();
-    eprintln!("加载模型…");
-    let engine = SherpaEngine::new(&models, config.engine.to_options())?;
+    eprintln!(
+        "加载模型（{}，threads={}，热词={} 条）…",
+        config.engine.asr_model.label(),
+        engine_opts.num_threads,
+        if config.engine.asr_model.supports_hotwords() {
+            engine_opts.hotwords.len()
+        } else {
+            0
+        }
+    );
+    let engine = SherpaEngine::new(&models, engine_opts)?;
     eprintln!("模型加载完成，用时 {:.1}s", t0.elapsed().as_secs_f64());
 
     let job = TranscribeJob {
@@ -353,7 +412,23 @@ fn transcribe(
 
     let cancel = CancelToken::new();
     let last_pct = std::cell::Cell::new(-1i32);
+    let stage_times = std::cell::RefCell::new(std::collections::HashMap::<String, f64>::new());
+    let cur_stage = std::cell::RefCell::new((None::<Stage>, std::time::Instant::now()));
     let progress = |p: vocmeet_core::asr::Progress| {
+        {
+            let mut cs = cur_stage.borrow_mut();
+            if cs.0 != Some(p.stage) {
+                let now = std::time::Instant::now();
+                if let Some(prev) = cs.0 {
+                    *stage_times
+                        .borrow_mut()
+                        .entry(format!("{prev:?}"))
+                        .or_insert(0.0) += now.duration_since(cs.1).as_secs_f64();
+                }
+                cs.0 = Some(p.stage);
+                cs.1 = now;
+            }
+        }
         let pct = (overall_progress(p.stage, p.fraction) * 100.0) as i32;
         if pct != last_pct.get() {
             eprint!("\r  [{pct:3}%] {:?} {}            ", p.stage, p.detail);
@@ -371,11 +446,21 @@ fn transcribe(
     println!();
     println!("转写完成：{} 条发言", utterances.len());
     if audio_secs > 0.0 {
+        let st = stage_times.borrow();
+        let vad_s = st.get("Vad").copied().unwrap_or(0.0);
+        let asr_s = st.get("Asr").copied().unwrap_or(0.0);
+        let diar_s = st.get("Diarization").copied().unwrap_or(0.0);
+        let punc_s = st.get("Punctuation").copied().unwrap_or(0.0);
         println!(
-            "音频 {:.1}s，耗时 {:.1}s，RTF = {:.3}",
+            "音频 {:.1}s，总耗时 {:.1}s (RTF={:.3}) | 分阶段: VAD {:.2}s / ASR {:.2}s (ASR RTF={:.3}) / 分离 {:.2}s / 标点 {:.2}s",
             audio_secs,
             elapsed,
-            elapsed / audio_secs
+            elapsed / audio_secs,
+            vad_s,
+            asr_s,
+            asr_s / audio_secs,
+            diar_s,
+            punc_s
         );
     }
     let low = utterances.iter().filter(|u| u.low_confidence).count();
@@ -393,14 +478,16 @@ fn transcribe(
         found.into_iter().collect::<Vec<_>>().join(", ")
     );
 
-    let s = open_store(config)?;
-    let meeting_id = match meeting {
-        Some(id) => id,
-        None => s.create_meeting(title, &now_iso())?,
-    };
-    s.replace_utterances(meeting_id, &utterances)?;
-    s.set_meeting_status(meeting_id, "transcribed")?;
-    println!("已写入会议 #{meeting_id}");
+    if !no_save {
+        let s = open_store(config)?;
+        let meeting_id = match meeting {
+            Some(id) => id,
+            None => s.create_meeting(title, &now_iso())?,
+        };
+        s.replace_utterances(meeting_id, &utterances)?;
+        s.set_meeting_status(meeting_id, "transcribed")?;
+        println!("已写入会议 #{meeting_id}");
+    }
 
     if let Some(path) = json_out {
         std::fs::write(&path, serde_json::to_string_pretty(&utterances)?)?;
